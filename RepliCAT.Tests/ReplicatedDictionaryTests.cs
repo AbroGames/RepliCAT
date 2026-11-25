@@ -758,6 +758,72 @@ public class ReplicatedDictionaryTests
         AssertValuesEqual(server.Values, client.Values);
     }
 
+    [Fact]
+    public void StringKeys_DifferingOnlyByLoneSurrogate_Replicate()
+    {
+        AssertSimilarKeysReplicate("\uD800", "\uD801");
+        AssertSimilarKeysReplicate("Player\uD83C", "Player\uD83D");
+    }
+
+    [Fact]
+    public void StringKeys_LoneSurrogateAndReplacementChar_Replicate()
+    {
+        AssertSimilarKeysReplicate("Player\uD83C", "Player\uFFFD");
+        AssertSimilarKeysReplicate("\uDC00x", "\uFFFDx");
+    }
+
+    /// <summary>
+    /// Два ключа, которые не должны схлопнуться на клиенте: полная запись, дельта, снимок и удаление одного ключа.
+    /// </summary>
+    private static void AssertSimilarKeysReplicate(string first, string second)
+    {
+        Replicator replicator = CreateReplicator();
+
+        // Полная запись с обоими ключами.
+        var full = new StringMapHolder();
+        full.Values[first] = 1;
+        full.Values[second] = 2;
+        ReplicationBaseline fullBaseline = replicator.CreateBaseline(full);
+        var fullClient = new StringMapHolder();
+        replicator.Apply(fullClient, Delta(replicator, fullBaseline));
+        AssertValuesEqual(full.Values, fullClient.Values);
+
+        // Дельты: ключи добавляются по одному.
+        var server = new StringMapHolder();
+        server.Values["other"] = 0;
+        ReplicationBaseline baseline = replicator.CreateBaseline(server);
+        var client = new StringMapHolder();
+        replicator.Apply(client, Delta(replicator, baseline));
+        server.Values[first] = 1;
+        replicator.Apply(client, Delta(replicator, baseline));
+        AssertValuesEqual(server.Values, client.Values);
+        server.Values[second] = 2;
+        replicator.Apply(client, Delta(replicator, baseline));
+        AssertValuesEqual(server.Values, client.Values);
+
+        // Снимок для позднего клиента.
+        var late = new StringMapHolder();
+        replicator.Apply(late, Snapshot(replicator, baseline));
+        AssertValuesEqual(server.Values, late.Values);
+
+        // Изменение одного значения, затем удаление одного ключа: второй остается.
+        server.Values[second] = 20;
+        byte[] change = Delta(replicator, baseline);
+        replicator.Apply(client, change);
+        replicator.Apply(late, change);
+        AssertValuesEqual(server.Values, client.Values);
+        AssertValuesEqual(server.Values, late.Values);
+
+        server.Values.Remove(first);
+        byte[] removal = Delta(replicator, baseline);
+        replicator.Apply(client, removal);
+        replicator.Apply(late, removal);
+        AssertValuesEqual(server.Values, client.Values);
+        AssertValuesEqual(server.Values, late.Values);
+        Assert.Equal(20, client.Values[second]);
+        Assert.False(client.Values.ContainsKey(first));
+    }
+
     // ---------- instances ----------
 
     [Fact]

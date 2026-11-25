@@ -1,11 +1,13 @@
 using System.Buffers;
-using System.Text;
 using RepliCAT.Bits;
 
 namespace RepliCAT.Codecs;
 
 /// <summary>
-/// Кодек строк. Формат: <c>varuint(byteCount + 1)</c> (0 означает <c>null</c>), затем байты UTF-8 по 8 бит.<br/>
+/// Кодек строк. Формат: <c>varuint(byteCount + 1)</c> (0 означает <c>null</c>), затем байты WTF-8 по 8 бит.<br/>
+/// WTF-8 - это UTF-8, в котором одиночный суррогат кодируется своими тремя байтами, а не заменяется на U+FFFD,
+/// поэтому любая строка передается без потерь, а байты строк без одиночных суррогатов совпадают с UTF-8.
+/// Некорректные байты при чтении бросают <see cref="ReplicationFormatException"/>.<br/>
 /// Сравнение ординальное. Длина строки в байтах ограничена <see cref="MaxByteCount"/>:
 /// запись более длинной строки бросает <see cref="ReplicationException"/>,
 /// чтение более длинной строки бросает <see cref="ReplicationFormatException"/>.
@@ -13,7 +15,7 @@ namespace RepliCAT.Codecs;
 public sealed class StringCodec : IReplicationCodec<string>
 {
     /// <summary>
-    /// Максимальная длина строки в байтах UTF-8 по умолчанию (64 KiB).
+    /// Максимальная длина строки в байтах WTF-8 по умолчанию (64 KiB).
     /// </summary>
     public const int DefaultMaxByteCount = 64 * 1024;
 
@@ -24,12 +26,10 @@ public sealed class StringCodec : IReplicationCodec<string>
 
     private const int StackBufferSize = 256;
 
-    private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false);
-
     /// <summary>
     /// Создает кодек с указанным лимитом длины строки.
     /// </summary>
-    /// <param name="maxByteCount">Максимальная длина строки в байтах UTF-8</param>
+    /// <param name="maxByteCount">Максимальная длина строки в байтах WTF-8</param>
     public StringCodec(int maxByteCount = DefaultMaxByteCount)
     {
         if (maxByteCount < 0)
@@ -41,7 +41,7 @@ public sealed class StringCodec : IReplicationCodec<string>
     }
 
     /// <summary>
-    /// Максимальная длина строки в байтах UTF-8.
+    /// Максимальная длина строки в байтах WTF-8.
     /// </summary>
     public int MaxByteCount { get; }
 
@@ -54,11 +54,11 @@ public sealed class StringCodec : IReplicationCodec<string>
             return;
         }
 
-        int byteCount = Utf8.GetByteCount(value);
+        int byteCount = Wtf8.GetByteCount(value);
         if (byteCount > MaxByteCount)
         {
             throw new ReplicationException(
-                $"String is too long for replication: {byteCount} bytes in UTF-8, the limit is {MaxByteCount} bytes.");
+                $"String is too long for replication: {byteCount} bytes in WTF-8, the limit is {MaxByteCount} bytes.");
         }
 
         writer.WriteVarUInt((ulong)byteCount + 1);
@@ -73,7 +73,7 @@ public sealed class StringCodec : IReplicationCodec<string>
             : (rented = ArrayPool<byte>.Shared.Rent(byteCount));
         try
         {
-            int written = Utf8.GetBytes(value, buffer);
+            int written = Wtf8.GetBytes(value, buffer);
             writer.WriteBytes(buffer[..written]);
         }
         finally
@@ -121,7 +121,7 @@ public sealed class StringCodec : IReplicationCodec<string>
         {
             buffer = buffer[..byteCount];
             reader.ReadBytes(buffer);
-            return Utf8.GetString(buffer);
+            return Wtf8.GetString(buffer);
         }
         finally
         {

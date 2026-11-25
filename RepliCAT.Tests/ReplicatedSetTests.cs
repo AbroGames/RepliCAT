@@ -628,6 +628,63 @@ public class ReplicatedSetTests
         AssertSetEqual(server.Values, client.Values);
     }
 
+    [Fact]
+    public void StringItems_DifferingOnlyByLoneSurrogate_Replicate()
+    {
+        AssertSimilarItemsReplicate("\uD800", "\uD801");
+        AssertSimilarItemsReplicate("Player\uD83C", "Player\uD83D");
+    }
+
+    [Fact]
+    public void StringItems_LoneSurrogateAndReplacementChar_Replicate()
+    {
+        AssertSimilarItemsReplicate("Player\uD83C", "Player\uFFFD");
+        AssertSimilarItemsReplicate("\uDC00x", "\uFFFDx");
+    }
+
+    /// <summary>
+    /// Два элемента, которые не должны схлопнуться на клиенте: полная запись, дельта, снимок и удаление одного элемента.
+    /// </summary>
+    private static void AssertSimilarItemsReplicate(string first, string second)
+    {
+        Replicator replicator = CreateReplicator();
+
+        // Полная запись с обоими элементами.
+        var full = new StringSetHolder();
+        full.Values.UnionWith([first, second]);
+        ReplicationBaseline fullBaseline = replicator.CreateBaseline(full);
+        var fullClient = new StringSetHolder();
+        replicator.Apply(fullClient, Delta(replicator, fullBaseline));
+        AssertSetEqual(full.Values, fullClient.Values);
+
+        // Дельты: элементы добавляются по одному.
+        var server = new StringSetHolder();
+        server.Values.Add("other");
+        ReplicationBaseline baseline = replicator.CreateBaseline(server);
+        var client = new StringSetHolder();
+        replicator.Apply(client, Delta(replicator, baseline));
+        server.Values.Add(first);
+        replicator.Apply(client, Delta(replicator, baseline));
+        AssertSetEqual(server.Values, client.Values);
+        server.Values.Add(second);
+        replicator.Apply(client, Delta(replicator, baseline));
+        AssertSetEqual(server.Values, client.Values);
+
+        // Снимок для позднего клиента.
+        var late = new StringSetHolder();
+        replicator.Apply(late, Snapshot(replicator, baseline));
+        AssertSetEqual(server.Values, late.Values);
+
+        // Удаление одного элемента: второй остается.
+        server.Values.Remove(first);
+        byte[] removal = Delta(replicator, baseline);
+        replicator.Apply(client, removal);
+        replicator.Apply(late, removal);
+        AssertSetEqual(server.Values, client.Values);
+        AssertSetEqual(server.Values, late.Values);
+        Assert.Equal(new HashSet<string> { "other", second }, new HashSet<string>(client.Values));
+    }
+
     // ---------- instances ----------
 
     [Fact]

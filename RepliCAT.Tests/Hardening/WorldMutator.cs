@@ -13,6 +13,16 @@ public sealed class WorldMutator
 {
     private const int MaxZoneDepth = 3;
 
+    /// <summary>
+    /// Ключи инвентаря. Часть различается только одиночным суррогатом, эмодзи или настоящим U+FFFD
+    /// и совпала бы на клиенте, если бы строки передавались с потерями.
+    /// </summary>
+    private static readonly string[] InventoryKeys =
+    [
+        "item0", "item1", "item2", "item3", "item4", "item5",
+        "item\uD83C", "item\uD83D", "item\uDFAE", "item\uFFFD", "item🎮"
+    ];
+
     private readonly Random _random;
     private int _nextId;
 
@@ -292,7 +302,7 @@ public sealed class WorldMutator
 
     private void MutateInventory(ReplicatedDictionary<string, int> inventory)
     {
-        string key = "item" + _random.Next(6);
+        string key = InventoryKeys[_random.Next(InventoryKeys.Length)];
         switch (_random.Next(4))
         {
             case 0:
@@ -528,10 +538,13 @@ public sealed class WorldMutator
 
     private string RandomString()
     {
-        return _random.Next(6) switch
+        return _random.Next(9) switch
         {
             0 => "",
             1 => "юникод-" + _random.Next(100),
+            2 => "эмодзи-🎮" + _random.Next(100),
+            3 => "обрезок-\uD83C" + _random.Next(100), // одиночный старший суррогат
+            4 => "\uDFAE\uD83C-" + _random.Next(100), // младший перед старшим: не пара
             _ => "s" + _random.Next(1000)
         };
     }

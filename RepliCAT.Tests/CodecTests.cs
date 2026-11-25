@@ -177,7 +177,7 @@ public class CodecTests
             AssertRoundTrip(v, 64);
         }
 
-        foreach (char v in new[] { '\0', 'a', 'Я', '￿' })
+        foreach (char v in new[] { '\0', 'a', 'Я', '\uFFFF' })
         {
             AssertRoundTrip(v, 16);
         }
@@ -354,6 +354,225 @@ public class CodecTests
     public void String_NegativeLimit_Throws()
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => new StringCodec(-1));
+    }
+
+    // ---------- string: WTF-8 ----------
+
+    /// <summary>
+    /// Символы, из которых составляются строки: обычные, настоящий U+FFFD и суррогаты (границы диапазонов
+    /// и половины эмодзи), так что среди сочетаний есть и одиночные суррогаты, и корректные пары.
+    /// </summary>
+    private static readonly char[] TrickyChars =
+        ['a', 'Ж', '\uFFFD', '\uD800', '\uDBFF', '\uDC00', '\uDFFF', '\uD83C', '\uDFAE'];
+
+    private static string DescribeChars(string value)
+    {
+        return string.Join(' ', value.Select(c => ((int)c).ToString("X4")));
+    }
+
+    private static byte[] WriteString(string value)
+    {
+        var writer = new BitWriter();
+        Get<string>().Write(writer, value);
+        return writer.ToArray();
+    }
+
+    /// <summary>
+    /// Читает строку из байтов <paramref name="content"/>, перед которыми записана корректная длина.
+    /// </summary>
+    private static string ReadStringBytes(params byte[] content)
+    {
+        var writer = new BitWriter();
+        writer.WriteVarUInt((ulong)content.Length + 1);
+        writer.WriteBytes(content);
+        var reader = new BitReader(writer.ToArray());
+        return Get<string>().Read(ref reader);
+    }
+
+    private static void AssertStringRoundTrips(string value)
+    {
+        string result = RoundTrip(value);
+        Assert.True(string.Equals(value, result, StringComparison.Ordinal),
+            $"expected {DescribeChars(value)}, actual {DescribeChars(result)}");
+    }
+
+    [Fact]
+    public void String_EveryCharAlone_RoundTrips()
+    {
+        for (int c = char.MinValue; c <= char.MaxValue; c++)
+        {
+            AssertStringRoundTrips(((char)c).ToString());
+        }
+    }
+
+    [Fact]
+    public void String_AllCombinationsOfTrickyChars_RoundTripAndEncodeUniquely()
+    {
+        var encodings = new HashSet<string>();
+        int count = 0;
+        foreach (char c0 in TrickyChars)
+        foreach (char c1 in TrickyChars)
+        foreach (char c2 in TrickyChars)
+        foreach (char c3 in TrickyChars)
+        {
+            string value = new([c0, c1, c2, c3]);
+            AssertStringRoundTrips(value);
+
+            byte[] data = WriteString(value);
+            Assert.True(encodings.Add(Convert.ToHexString(data)), $"not unique: {DescribeChars(value)}");
+            Assert.True(data.Length == 1 + Encoding.UTF8.GetByteCount(value), $"length: {DescribeChars(value)}");
+            count++;
+        }
+
+        Assert.Equal(TrickyChars.Length * TrickyChars.Length * TrickyChars.Length * TrickyChars.Length, count);
+    }
+
+    [Fact]
+    public void String_LongWithLoneSurrogates_RoundTrips()
+    {
+        // Длиннее буфера на стеке: байты лежат в буфере из пула
+        AssertStringRoundTrips(new string('\uD800', 5000));
+        AssertStringRoundTrips(new string('\uDFFF', 5000));
+        AssertStringRoundTrips(string.Concat(Enumerable.Repeat("a\uD83Cя\uDFAE🎮\uFFFD", 1000)));
+    }
+
+    [Fact]
+    public void String_LoneSurrogateAroundStackBufferSize_RoundTrips()
+    {
+        for (int length = 250; length <= 260; length++)
+        {
+            string filler = new('a', length);
+            AssertStringRoundTrips(filler + "\uD83C");
+            AssertStringRoundTrips("\uD83C" + filler);
+        }
+    }
+
+    [Fact]
+    public void String_WellFormed_IsWrittenAsUtf8()
+    {
+        foreach (string value in new[] { "a", "hello", "Привет, 世界 🎮", "\0", "\uFFFD", "\uD7FF\uE000\uFFFF", "\U00010000\U0010FFFF" })
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(value);
+            Assert.Equal([(byte)(utf8.Length + 1), .. utf8], WriteString(value));
+            Assert.Equal(value, ReadStringBytes(utf8));
+        }
+
+        // Все скалярные значения Unicode в одной строке
+        var sb = new StringBuilder();
+        for (int scalar = 0; scalar <= 0x10FFFF; scalar++)
+        {
+            if (Rune.IsValid(scalar))
+            {
+                sb.Append(new Rune(scalar).ToString());
+            }
+        }
+
+        string all = sb.ToString();
+        var codec = new StringCodec(int.MaxValue);
+        var expected = new BitWriter();
+        byte[] allUtf8 = Encoding.UTF8.GetBytes(all);
+        expected.WriteVarUInt((ulong)allUtf8.Length + 1);
+        expected.WriteBytes(allUtf8);
+        var actual = new BitWriter();
+        codec.Write(actual, all);
+        byte[] data = actual.ToArray();
+        Assert.True(expected.ToArray().AsSpan().SequenceEqual(data));
+
+        var reader = new BitReader(data);
+        Assert.True(all.AsSpan().SequenceEqual(codec.Read(ref reader)));
+    }
+
+    [Fact]
+    public void String_LoneSurrogate_IsWrittenAsItsOwnThreeBytes()
+    {
+        Assert.Equal(new byte[] { 4, 0xED, 0xA0, 0x80 }, WriteString("\uD800"));
+        Assert.Equal(new byte[] { 4, 0xED, 0xAF, 0xBF }, WriteString("\uDBFF"));
+        Assert.Equal(new byte[] { 4, 0xED, 0xB0, 0x80 }, WriteString("\uDC00"));
+        Assert.Equal(new byte[] { 4, 0xED, 0xBF, 0xBF }, WriteString("\uDFFF"));
+        Assert.Equal(new byte[] { 6, (byte)'a', 0xED, 0xA0, 0xBC, (byte)'b' }, WriteString("a\uD83Cb"));
+        // Настоящий U+FFFD отличается от одиночного суррогата, а пара остается четырьмя байтами
+        Assert.Equal(new byte[] { 4, 0xEF, 0xBF, 0xBD }, WriteString("\uFFFD"));
+        Assert.Equal(new byte[] { 5, 0xF0, 0x9F, 0x8E, 0xAE }, WriteString("🎮"));
+    }
+
+    [Fact]
+    public void String_LimitCountsLoneSurrogateAsThreeBytes()
+    {
+        var codec = new StringCodec(5);
+        var writer = new BitWriter();
+
+        codec.Write(writer, "ab\uD83C");
+        int position = writer.BitPosition;
+        Assert.Throws<ReplicationException>(() => codec.Write(writer, "abc\uD83C"));
+        Assert.Throws<ReplicationException>(() => codec.Write(writer, "\uD83C\uD83C"));
+        Assert.Equal(position, writer.BitPosition);
+
+        byte[] data = writer.ToArray();
+        var reader = new BitReader(data);
+        Assert.Equal("ab\uD83C", codec.Read(ref reader));
+        Assert.Throws<ReplicationFormatException>(() =>
+        {
+            var smallReader = new BitReader(data);
+            new StringCodec(4).Read(ref smallReader);
+        });
+    }
+
+    [Fact]
+    public void String_InvalidBytes_ThrowFormatException()
+    {
+        byte[][] invalid =
+        [
+            [0xFF], // такого байта в UTF-8 нет
+            [0x80], // продолжение без начала
+            [0xC0, 0x80], // слишком длинная запись U+0000
+            [0xE0, 0x80, 0x80], // то же тремя байтами
+            [0xF4, 0x90, 0x80, 0x80], // больше U+10FFFF
+            [0xF0, 0x9F, 0x8E], // обрезанный эмодзи
+            [0xED], // обрезанный суррогат
+            [0xED, 0xA0],
+            [0xED, 0xA0, 0x41], // третий байт не продолжение
+            [0xED, 0xA0, 0xC0],
+            [0xED, 0xC0, 0x80], // второй байт не продолжение
+            [0xED, 0xA0, 0xBC, 0xED, 0xBE, 0xAE], // пара суррогатов двумя тройками
+            [0xED, 0xA0, 0x80, 0xED, 0xA0, 0xBC, 0xED, 0xBE, 0xAE] // то же после одиночного старшего
+        ];
+        foreach (byte[] bytes in invalid)
+        {
+            Assert.Throws<ReplicationFormatException>(() => ReadStringBytes(bytes));
+            // Ошибка не зависит от соседей и от того, что строка уже содержит одиночный суррогат
+            Assert.Throws<ReplicationFormatException>(() => ReadStringBytes([0x41, .. bytes]));
+            Assert.Throws<ReplicationFormatException>(() => ReadStringBytes([.. bytes, 0x41]));
+            Assert.Throws<ReplicationFormatException>(() => ReadStringBytes([0xED, 0xB0, 0x80, .. bytes]));
+        }
+    }
+
+    [Fact]
+    public void String_SurrogatesThatAreNotPair_AreReadSeparately()
+    {
+        // Младший, затем старший: это не пара
+        Assert.Equal("\uDC00\uD800", ReadStringBytes(0xED, 0xB0, 0x80, 0xED, 0xA0, 0x80));
+        Assert.Equal("\uD83C\uD83C", ReadStringBytes(0xED, 0xA0, 0xBC, 0xED, 0xA0, 0xBC));
+        Assert.Equal("\uD83Ca\uDFAE", ReadStringBytes(0xED, 0xA0, 0xBC, 0x61, 0xED, 0xBE, 0xAE));
+        // Одиночный старший перед настоящей парой и одиночный младший после нее
+        Assert.Equal("\uD83C🎮", ReadStringBytes(0xED, 0xA0, 0xBC, 0xF0, 0x9F, 0x8E, 0xAE));
+        Assert.Equal("🎮\uDFAE", ReadStringBytes(0xF0, 0x9F, 0x8E, 0xAE, 0xED, 0xBE, 0xAE));
+    }
+
+    [Fact]
+    public void Wtf8_GetBytes_FitsExactBufferAndRejectsSmaller()
+    {
+        foreach (string value in new[] { "", "a", "\uD83C", "a\uD83C", "\uDFAEa", "\uD83C\uD83C\uDFAE", "Ж\uDC00🎮\uD800" })
+        {
+            int byteCount = Wtf8.GetByteCount(value);
+            byte[] exact = new byte[byteCount];
+            Assert.Equal(byteCount, Wtf8.GetBytes(value, exact));
+            Assert.Equal(value, Wtf8.GetString(exact));
+
+            for (int size = 0; size < byteCount; size++)
+            {
+                Assert.Throws<ArgumentException>(() => Wtf8.GetBytes(value, new byte[size]));
+            }
+        }
     }
 
     // ---------- enums ----------
